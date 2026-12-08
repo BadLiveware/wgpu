@@ -678,6 +678,18 @@ impl Device {
     }
 
     /// Set a DeviceLostCallback on this device.
+    ///
+    /// The callback is called once the device is lost or destroyed; one set
+    /// before it is dropped uncalled. The buffers and textures the device
+    /// tracks are destroyed only after the callback has returned (and any
+    /// other taken from the device meanwhile), so work recorded on the same
+    /// device outside wgpu (through [`Device::as_hal`]) can be ended in it.
+    ///
+    /// Where the loss is found inside a call into the device (a submit that
+    /// fails), the callback is called inside that call, with locks of the
+    /// device held: it must not call into the device there. Where a poll
+    /// finds it (a destroyed device), it is called after the poll, with
+    /// nothing held.
     pub fn set_device_lost_callback(
         &self,
         callback: impl Fn(DeviceLostReason, String) + Send + 'static,

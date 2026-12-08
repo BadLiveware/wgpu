@@ -1,5 +1,5 @@
 use alloc::{boxed::Box, string::String, vec::Vec};
-use core::{fmt, num::NonZeroU32};
+use core::{fmt, mem, num::NonZeroU32};
 
 use crate::{
     binding_model,
@@ -209,20 +209,19 @@ impl UserClosures {
         for closure in self.submissions {
             closure();
         }
-        for invocation in self.device_lost_invocations {
-            let DeviceLostInvocation {
-                closure,
-                reason,
-                message,
-                release,
-            } = invocation;
-            closure(reason, message);
+        for mut invocation in self.device_lost_invocations {
+            if let Some(closure) = invocation.closure.take() {
+                closure(invocation.reason, mem::take(&mut invocation.message));
+            }
             // The device's resources, released only once the closure has
             // returned, and only if it was the last one out (see
-            // `Device::maintain`). If the closure panics, `release` is dropped
-            // with the closure counted back in, and the next `maintain` releases.
-            if let Some(release) = release {
-                release.closure_returned();
+            // `resource::LostClosure`). If the closure panics, it is counted
+            // back in as the invocation drops, and the next `maintain`
+            // releases.
+            if let Some(out) = invocation.out.take() {
+                if let Some(resources) = out.returned() {
+                    resources.release();
+                }
             }
         }
     }
@@ -234,12 +233,22 @@ pub type DeviceLostClosure = Box<dyn FnOnce(DeviceLostReason, String) + Send + '
 pub type DeviceLostClosure = Box<dyn FnOnce(DeviceLostReason, String) + 'static>;
 
 pub struct DeviceLostInvocation {
-    closure: DeviceLostClosure,
+    closure: Option<DeviceLostClosure>,
     reason: DeviceLostReason,
     message: String,
-    /// The device's buffers and textures, destroyed after the closure if it is
-    /// the last one out.
-    release: Option<resource::LostRelease>,
+    /// The closure counted out of the device (see `resource::LostClosure`).
+    out: Option<resource::LostClosureOut>,
+}
+
+impl Drop for DeviceLostInvocation {
+    fn drop(&mut self) {
+        // Dropped unfired (an error after `maintain`, or an earlier callback
+        // in `UserClosures::fire` that panicked): the closure goes back, to be
+        // handed out by the next `maintain`.
+        if let (Some(closure), Some(out)) = (self.closure.take(), self.out.take()) {
+            out.put_back(closure);
+        }
+    }
 }
 
 pub(crate) fn map_buffer(

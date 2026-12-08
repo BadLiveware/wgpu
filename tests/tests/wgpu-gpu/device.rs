@@ -539,7 +539,14 @@ fn holds_raw(texture: &wgpu::Texture) -> bool {
 #[cfg(not(wasm_test))]
 #[gpu_test]
 static DEVICE_DESTROY_THEN_LOST_BEFORE_RELEASE: GpuTestConfiguration = GpuTestConfiguration::new()
-    .parameters(TestParameters::default().enable_noop())
+    .parameters(
+        TestParameters::default()
+            .enable_noop()
+            // The backends whose textures `holds_raw` can look into.
+            .skip(FailureCase::backend(
+                wgpu::Backends::all() - wgpu::Backends::VULKAN - wgpu::Backends::NOOP,
+            )),
+    )
     .run_async(|ctx| async move {
         // This test checks that a destroyed device's textures are still whole
         // while its DeviceLostClosure runs, also when a new closure is set and
@@ -561,26 +568,40 @@ static DEVICE_DESTROY_THEN_LOST_BEFORE_RELEASE: GpuTestConfiguration = GpuTestCo
             usage: wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
         });
-        if !holds_raw(&texture) {
-            // A backend this test cannot look into.
-            return;
-        }
+        assert!(
+            holds_raw(&texture),
+            "The texture should hold its backend's texture."
+        );
 
         let seen = Arc::new(Mutex::new(None));
+        let second_called = Arc::new(AtomicBool::new(false));
         let callback = {
             let device = ctx.device.clone();
             let texture = texture.clone();
             let seen = seen.clone();
+            let second_called = second_called.clone();
             Box::new(move |reason, _message| {
                 let at_start = holds_raw(&texture);
-                device.set_device_lost_callback(Box::new(|_reason, _message| {}));
-                std::thread::scope(|scope| {
-                    scope.spawn(|| {
-                        let _ = device.poll(wgpu::PollType::Poll);
-                    });
+                let second = {
+                    let texture = texture.clone();
+                    let second_called = second_called.clone();
+                    move |_reason, _message| {
+                        assert!(
+                            holds_raw(&texture),
+                            "The texture should be whole while the second callback runs."
+                        );
+                        second_called.store(true, std::sync::atomic::Ordering::SeqCst);
+                    }
+                };
+                device.set_device_lost_callback(Box::new(second));
+                let polled = std::thread::scope(|scope| {
+                    scope
+                        .spawn(|| device.poll(wgpu::PollType::Poll).is_ok())
+                        .join()
+                        .unwrap_or(false)
                 });
                 let at_end = holds_raw(&texture);
-                *seen.lock().unwrap() = Some((reason, at_start, at_end));
+                *seen.lock().unwrap() = Some((reason, at_start, polled, at_end));
             })
         };
         ctx.device.set_device_lost_callback(callback);
@@ -592,7 +613,7 @@ static DEVICE_DESTROY_THEN_LOST_BEFORE_RELEASE: GpuTestConfiguration = GpuTestCo
             .unwrap()
             .is_queue_empty());
 
-        let (reason, at_start, at_end) = seen
+        let (reason, at_start, polled, at_end) = seen
             .lock()
             .unwrap()
             .take()
@@ -604,6 +625,14 @@ static DEVICE_DESTROY_THEN_LOST_BEFORE_RELEASE: GpuTestConfiguration = GpuTestCo
         assert!(
             at_start,
             "The texture should be whole when the device lost callback is called."
+        );
+        assert!(
+            polled,
+            "The poll inside the device lost callback should succeed."
+        );
+        assert!(
+            second_called.load(std::sync::atomic::Ordering::SeqCst),
+            "The callback set inside the first should be called by the poll meanwhile."
         );
         assert!(
             at_end,

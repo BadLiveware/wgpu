@@ -1,4 +1,6 @@
 use std::sync::atomic::AtomicBool;
+#[cfg(not(wasm_test))]
+use std::sync::{Arc, Mutex};
 
 use wgpu_test::{
     gpu_test, FailureCase, GpuTestConfiguration, GpuTestInitializer, TestParameters, TestingContext,
@@ -17,7 +19,11 @@ pub fn all_tests(vec: &mut Vec<GpuTestInitializer>) {
 
     #[cfg(not(wasm_test))]
     {
-        vec.extend([DEVICE_LIFETIME_CHECK, MULTIPLE_DEVICES]);
+        vec.extend([
+            DEVICE_LIFETIME_CHECK,
+            MULTIPLE_DEVICES,
+            DEVICE_DESTROY_THEN_LOST_BEFORE_RELEASE,
+        ]);
     }
 }
 
@@ -516,6 +522,97 @@ static DEVICE_DESTROY_THEN_LOST: GpuTestConfiguration = GpuTestConfiguration::ne
         assert!(
             WAS_CALLED.load(std::sync::atomic::Ordering::SeqCst),
             "Device lost callback should have been called."
+        );
+    });
+
+/// Whether `texture` still holds its texture of the backend (it is not
+/// destroyed), on the backends this can look into: false on any other.
+#[cfg(not(wasm_test))]
+fn holds_raw(texture: &wgpu::Texture) -> bool {
+    // SAFETY: the backend's texture is only looked for, not used.
+    unsafe {
+        texture.as_hal::<wgpu::hal::api::Vulkan>().is_some()
+            || texture.as_hal::<wgpu::hal::api::Noop>().is_some()
+    }
+}
+
+#[cfg(not(wasm_test))]
+#[gpu_test]
+static DEVICE_DESTROY_THEN_LOST_BEFORE_RELEASE: GpuTestConfiguration = GpuTestConfiguration::new()
+    .parameters(TestParameters::default().enable_noop())
+    .run_async(|ctx| async move {
+        // This test checks that a destroyed device's textures are still whole
+        // while its DeviceLostClosure runs, also when a new closure is set and
+        // the device polled on another thread meanwhile (which calls the new
+        // one), and destroyed once both have returned: work recorded on the
+        // same device beside wgpu (through the hal) may use them until the
+        // closure has told it to end.
+        let texture = ctx.device.create_texture(&wgpu::TextureDescriptor {
+            label: None,
+            size: wgpu::Extent3d {
+                width: 4,
+                height: 4,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        if !holds_raw(&texture) {
+            // A backend this test cannot look into.
+            return;
+        }
+
+        let seen = Arc::new(Mutex::new(None));
+        let callback = {
+            let device = ctx.device.clone();
+            let texture = texture.clone();
+            let seen = seen.clone();
+            Box::new(move |reason, _message| {
+                let at_start = holds_raw(&texture);
+                device.set_device_lost_callback(Box::new(|_reason, _message| {}));
+                std::thread::scope(|scope| {
+                    scope.spawn(|| {
+                        let _ = device.poll(wgpu::PollType::Poll);
+                    });
+                });
+                let at_end = holds_raw(&texture);
+                *seen.lock().unwrap() = Some((reason, at_start, at_end));
+            })
+        };
+        ctx.device.set_device_lost_callback(callback);
+
+        ctx.device.destroy();
+        assert!(ctx
+            .async_poll(wgpu::PollType::wait_indefinitely())
+            .await
+            .unwrap()
+            .is_queue_empty());
+
+        let (reason, at_start, at_end) = seen
+            .lock()
+            .unwrap()
+            .take()
+            .expect("Device lost callback should have been called.");
+        assert!(
+            matches!(reason, wgpu::DeviceLostReason::Destroyed),
+            "Device lost info reason should match DeviceLostReason::Destroyed."
+        );
+        assert!(
+            at_start,
+            "The texture should be whole when the device lost callback is called."
+        );
+        assert!(
+            at_end,
+            "The texture should be whole while the device lost callback runs, \
+             also when another is set and called meanwhile."
+        );
+        assert!(
+            !holds_raw(&texture),
+            "The texture should be destroyed once the device lost callback has returned."
         );
     });
 

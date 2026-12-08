@@ -210,11 +210,19 @@ impl UserClosures {
             closure();
         }
         for invocation in self.device_lost_invocations {
-            (invocation.closure)(invocation.reason, invocation.message);
+            let DeviceLostInvocation {
+                closure,
+                reason,
+                message,
+                release,
+            } = invocation;
+            closure(reason, message);
             // The device's resources, released only once the closure has
-            // returned (see `Device::maintain`).
-            if let Some(release) = invocation.release {
-                release.release();
+            // returned, and only if it was the last one out (see
+            // `Device::maintain`). If the closure panics, `release` is dropped
+            // with the closure counted back in, and the next `maintain` releases.
+            if let Some(release) = release {
+                release.closure_returned();
             }
         }
     }
@@ -229,8 +237,9 @@ pub struct DeviceLostInvocation {
     closure: DeviceLostClosure,
     reason: DeviceLostReason,
     message: String,
-    /// The device's buffers and textures, destroyed after the closure.
-    release: Option<resource::GpuResourcesToRelease>,
+    /// The device's buffers and textures, destroyed after the closure if it is
+    /// the last one out.
+    release: Option<resource::LostRelease>,
 }
 
 pub(crate) fn map_buffer(

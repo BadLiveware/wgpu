@@ -251,6 +251,12 @@ pub struct Device {
     /// has been destroyed and its queues are empty.
     pub(crate) device_lost_closure: Mutex<Option<DeviceLostClosure>>,
 
+    /// Whether `maintain` handed the device-lost closure out with the release of
+    /// the device's buffers and textures, to run once the closure has returned: a
+    /// later `maintain` then leaves the release to it. Read and written only with
+    /// `device_lost_closure` locked.
+    lost_release_deferred: AtomicBool,
+
     /// Stores the state of buffers and textures.
     pub(crate) trackers: Mutex<DeviceTracker>,
     pub(crate) tracker_indices: TrackerIndexAllocators,
@@ -541,6 +547,7 @@ impl Device {
             snatchable_lock: unsafe { SnatchLock::new(rank::DEVICE_SNATCHABLE_LOCK) },
             valid: AtomicBool::new(true),
             device_lost_closure: Mutex::new(rank::DEVICE_LOST_CLOSURE, None),
+            lost_release_deferred: AtomicBool::new(false),
             trackers: Mutex::new(
                 rank::DEVICE_TRACKERS,
                 DeviceTracker::new(ordered_buffer_usages, ordered_texture_usages),
@@ -979,18 +986,35 @@ impl Device {
         let mut should_release_gpu_resource = false;
         if !device_valid && queue_empty {
             // We can release gpu resources associated with this device (but not
-            // while holding the life_tracker lock).
-            should_release_gpu_resource = true;
-
+            // while holding the life_tracker lock), once the DeviceLostClosure, if
+            // there is one, has returned: work the user recorded beside wgpu on
+            // the same device (raw, through the hal) may still use them, and the
+            // closure is where the user hears that it must end.
+            //
             // If we have a DeviceLostClosure, build an invocation with the
-            // reason DeviceLostReason::Destroyed and no message.
-            if let Some(device_lost_closure) = self.device_lost_closure.lock().take() {
+            // reason DeviceLostReason::Destroyed and no message, and the release
+            // to follow it. Without one, `lose` has called it (holding this lock
+            // until it returned) or there never was one, and we release now,
+            // unless an earlier `maintain` handed it out with the release.
+            let device_lost_closure = {
+                let mut device_lost_closure = self.device_lost_closure.lock();
+                let taken = device_lost_closure.take();
+                if taken.is_some() {
+                    self.lost_release_deferred.store(true, Ordering::Relaxed);
+                } else {
+                    should_release_gpu_resource =
+                        !self.lost_release_deferred.load(Ordering::Relaxed);
+                }
+                taken
+            };
+            if let Some(device_lost_closure) = device_lost_closure {
                 user_closures
                     .device_lost_invocations
                     .push(DeviceLostInvocation {
                         closure: device_lost_closure,
                         reason: DeviceLostReason::Destroyed,
                         message: String::new(),
+                        release: Some(self.gpu_resources_to_release()),
                     });
             }
         }
@@ -5419,9 +5443,14 @@ impl Device {
         // places to prevent new work from being submitted.
         self.valid.store(false, Ordering::Release);
 
-        // 1) Resolve the GPUDevice device.lost promise.
-        if let Some(device_lost_closure) = self.device_lost_closure.lock().take() {
-            device_lost_closure(DeviceLostReason::Unknown, message.to_string());
+        // 1) Resolve the GPUDevice device.lost promise. The lock is held while the
+        // closure runs: a `maintain` that finds the device lost meanwhile waits
+        // for it, and releases the device's resources only after it returned.
+        {
+            let mut device_lost_closure = self.device_lost_closure.lock();
+            if let Some(device_lost_closure) = device_lost_closure.take() {
+                device_lost_closure(DeviceLostReason::Unknown, message.to_string());
+            }
         }
 
         // 2) Complete any outstanding mapAsync() steps.
@@ -5442,17 +5471,16 @@ impl Device {
         // initiate movement into those buckets, and it can do that by calling
         // "destroy" on all the resources we know about.
 
-        // During these iterations, we discard all errors. We don't care!
+        self.gpu_resources_to_release().release();
+    }
+
+    /// The buffers and textures `release_gpu_resources` destroys, gathered to be
+    /// destroyed now or after the device-lost closure has returned.
+    fn gpu_resources_to_release(&self) -> GpuResourcesToRelease {
         let trackers = self.trackers.lock();
-        for buffer in trackers.buffers.used_resources() {
-            if let Some(buffer) = Weak::upgrade(buffer) {
-                buffer.destroy();
-            }
-        }
-        for texture in trackers.textures.used_resources() {
-            if let Some(texture) = Weak::upgrade(texture) {
-                texture.destroy();
-            }
+        GpuResourcesToRelease {
+            buffers: trackers.buffers.used_resources().cloned().collect(),
+            textures: trackers.textures.used_resources().cloned().collect(),
         }
     }
 
@@ -5471,6 +5499,29 @@ impl Device {
 
     pub fn generate_allocator_report(&self) -> Option<wgt::AllocatorReport> {
         self.raw().generate_allocator_report()
+    }
+}
+
+/// A lost device's buffers and textures, destroyed together (see
+/// `Device::release_gpu_resources`).
+pub(crate) struct GpuResourcesToRelease {
+    buffers: Vec<Weak<Buffer>>,
+    textures: Vec<Weak<Texture>>,
+}
+
+impl GpuResourcesToRelease {
+    pub(crate) fn release(self) {
+        // During these iterations, we discard all errors. We don't care!
+        for buffer in self.buffers {
+            if let Some(buffer) = Weak::upgrade(&buffer) {
+                buffer.destroy();
+            }
+        }
+        for texture in self.textures {
+            if let Some(texture) = Weak::upgrade(&texture) {
+                texture.destroy();
+            }
+        }
     }
 }
 

@@ -574,23 +574,20 @@ static DEVICE_DESTROY_THEN_LOST_BEFORE_RELEASE: GpuTestConfiguration = GpuTestCo
         );
 
         let seen = Arc::new(Mutex::new(None));
-        let second_called = Arc::new(AtomicBool::new(false));
+        let second_seen = Arc::new(Mutex::new(None));
         let callback = {
             let device = ctx.device.clone();
             let texture = texture.clone();
             let seen = seen.clone();
-            let second_called = second_called.clone();
+            let second_seen = second_seen.clone();
             Box::new(move |reason, _message| {
                 let at_start = holds_raw(&texture);
                 let second = {
                     let texture = texture.clone();
-                    let second_called = second_called.clone();
-                    move |_reason, _message| {
-                        assert!(
-                            holds_raw(&texture),
-                            "The texture should be whole while the second callback runs."
-                        );
-                        second_called.store(true, std::sync::atomic::Ordering::SeqCst);
+                    let second_seen = second_seen.clone();
+                    move |reason, message: String| {
+                        *second_seen.lock().unwrap() =
+                            Some((reason, message.is_empty(), holds_raw(&texture)));
                     }
                 };
                 device.set_device_lost_callback(Box::new(second));
@@ -630,9 +627,17 @@ static DEVICE_DESTROY_THEN_LOST_BEFORE_RELEASE: GpuTestConfiguration = GpuTestCo
             polled,
             "The poll inside the device lost callback should succeed."
         );
+        let (second_reason, second_message_empty, second_whole) =
+            second_seen.lock().unwrap().take().expect(
+                "The callback set inside the first should be called by the poll meanwhile.",
+            );
         assert!(
-            second_called.load(std::sync::atomic::Ordering::SeqCst),
-            "The callback set inside the first should be called by the poll meanwhile."
+            matches!(second_reason, wgpu::DeviceLostReason::Destroyed) && second_message_empty,
+            "The second callback should be called with the reason Destroyed and no message."
+        );
+        assert!(
+            second_whole,
+            "The texture should be whole while the second callback runs."
         );
         assert!(
             at_end,

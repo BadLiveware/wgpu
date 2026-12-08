@@ -252,6 +252,11 @@ pub struct Device {
     /// from it and not yet returned (see [`LostClosure`]).
     pub(crate) device_lost_closure: Arc<Mutex<LostClosure>>,
 
+    /// How many times the buffers and textures to release once the device is
+    /// lost have been gathered, counted under the trackers' lock: of two
+    /// gatherings, the one counted later saw the trackers as they stood later.
+    lost_gatherings: AtomicU64,
+
     /// Stores the state of buffers and textures.
     pub(crate) trackers: Mutex<DeviceTracker>,
     pub(crate) tracker_indices: TrackerIndexAllocators,
@@ -545,6 +550,7 @@ impl Device {
                 rank::DEVICE_LOST_CLOSURE,
                 LostClosure::default(),
             )),
+            lost_gatherings: AtomicU64::new(0),
             trackers: Mutex::new(
                 rank::DEVICE_TRACKERS,
                 DeviceTracker::new(ordered_buffer_usages, ordered_texture_usages),
@@ -987,18 +993,18 @@ impl Device {
             // through the hal) may still use them, and the closure is where the
             // user hears that it must end.
             //
-            // If we have a DeviceLostClosure, build an invocation with the
-            // reason DeviceLostReason::Destroyed and no message; the last
-            // closure out releases when it returns (see `LostClosure`). Without
-            // one, `lose` or an earlier `maintain` has taken it, or there never
-            // was one: we release now if no closure is out, or else leave the
-            // resources as they stand now to the last one out. (Gathered before
-            // the closure's lock is taken: its rank is a leaf.)
+            // The resources as they stand now are kept for the last closure out
+            // (see `LostClosure`). If we have a DeviceLostClosure, build an
+            // invocation with the reason DeviceLostReason::Destroyed and no
+            // message; it releases when it returns, if it is the last one out.
+            // Without one, `lose` or an earlier `maintain` has taken it, or there
+            // never was one: we release now if no closure is out. (Gathered
+            // before the closure's lock is taken: its rank is a leaf.)
             let resources = self.gpu_resources_to_release();
             let mut lost = self.device_lost_closure.lock();
+            lost.keep(resources);
             if let Some(closure) = lost.closure.take() {
                 let out = LostClosureOut::new(&self.device_lost_closure, &mut lost);
-                lost.to_release = Some(resources);
                 drop(lost);
                 user_closures
                     .device_lost_invocations
@@ -1009,10 +1015,11 @@ impl Device {
                         out: Some(out),
                     });
             } else if lost.out == 0 {
+                let newest = lost.to_release.take();
                 drop(lost);
-                resources.release();
-            } else {
-                lost.to_release = Some(resources);
+                if let Some(resources) = newest {
+                    resources.release();
+                }
             }
         }
 
@@ -5484,6 +5491,7 @@ impl Device {
     fn gpu_resources_to_release(&self) -> GpuResourcesToRelease {
         let trackers = self.trackers.lock();
         GpuResourcesToRelease {
+            gathering: self.lost_gatherings.fetch_add(1, Ordering::Relaxed),
             buffers: trackers.buffers.used_resources().cloned().collect(),
             textures: trackers.textures.used_resources().cloned().collect(),
         }
@@ -5514,12 +5522,14 @@ impl Device {
 /// through the hal) may still use them, and the closure is where the user
 /// hears that it must end. A closure taken by `Device::maintain` and fired by
 /// `UserClosures::fire` releases them when it returns, if it is the last one
-/// out, as they stood at the last `maintain`; one taken and called by
-/// `Device::lose` does not (locks of the device may be held there), nor one
-/// that panics, and the next `maintain` releases. A closure handed out by
-/// `maintain` and dropped uncalled (an error after `maintain`, or an earlier
-/// callback in `fire` that panicked) goes back, to be handed out by the next
-/// `maintain`, unless another has been set meanwhile. A closure set once the
+/// out and no other waits to be handed out, as they stood at the latest
+/// gathering (each `maintain` that finds the device lost gathers them); one
+/// taken and called by `Device::lose` does not (locks of the device may be
+/// held there), nor one that panics, and the next `maintain` releases. A
+/// closure set while one is out, or handed out by `maintain` and dropped
+/// uncalled (an error after `maintain`, or an earlier callback in `fire` that
+/// panicked, unless another has been set meanwhile), is handed out by the next
+/// `maintain`, and the release waits for it too. A closure set once the
 /// release has begun may be called during it or after.
 #[derive(Default)]
 pub(crate) struct LostClosure {
@@ -5527,10 +5537,24 @@ pub(crate) struct LostClosure {
     pub(crate) closure: Option<DeviceLostClosure>,
     /// How many closures have been taken and not yet returned.
     out: usize,
-    /// The device's buffers and textures as they stood at the last `maintain`
-    /// that found the device lost with a closure out: released by the last one
-    /// out.
+    /// The device's buffers and textures as they stood at the latest gathering
+    /// by a `maintain` that found the device lost: released by the last
+    /// closure out, or by a `maintain` that finds none out.
     to_release: Option<GpuResourcesToRelease>,
+}
+
+impl LostClosure {
+    /// Keeps `resources` to be released, unless what is kept was gathered
+    /// later (two polls may gather, and then keep, in either order).
+    fn keep(&mut self, resources: GpuResourcesToRelease) {
+        if self
+            .to_release
+            .as_ref()
+            .is_none_or(|kept| kept.gathering < resources.gathering)
+        {
+            self.to_release = Some(resources);
+        }
+    }
 }
 
 /// One device-lost closure taken from `Device::device_lost_closure` and not yet
@@ -5546,12 +5570,13 @@ impl LostClosureOut {
     }
 
     /// The closure has returned: what is to be released, if it was the last
-    /// one out.
+    /// one out and no other waits to be handed out (set meanwhile, or put
+    /// back: the next `maintain` hands it out, and it releases).
     pub(crate) fn returned(mut self) -> Option<GpuResourcesToRelease> {
         let slot = self.0.take()?;
         let mut lost = slot.lock();
         lost.out -= 1;
-        if lost.out == 0 {
+        if lost.out == 0 && lost.closure.is_none() {
             lost.to_release.take()
         } else {
             None
@@ -5590,6 +5615,8 @@ impl Drop for LostClosureOut {
 /// A lost device's buffers and textures, destroyed together (see
 /// `Device::gpu_resources_to_release`).
 pub(crate) struct GpuResourcesToRelease {
+    /// Which gathering this is (see `Device::lost_gatherings`).
+    gathering: u64,
     buffers: Vec<Weak<Buffer>>,
     textures: Vec<Weak<Texture>>,
 }
@@ -5638,11 +5665,16 @@ mod lost_closure_tests {
         LostClosureOut::new(slot, &mut slot.lock())
     }
 
-    fn nothing() -> GpuResourcesToRelease {
+    fn gathered(gathering: u64) -> GpuResourcesToRelease {
         GpuResourcesToRelease {
+            gathering,
             buffers: Vec::new(),
             textures: Vec::new(),
         }
+    }
+
+    fn nothing() -> GpuResourcesToRelease {
+        gathered(0)
     }
 
     fn noting(called: &Arc<AtomicBool>) -> DeviceLostClosure {
@@ -5730,5 +5762,62 @@ mod lost_closure_tests {
         assert!(called.load(Ordering::SeqCst));
         assert_eq!(lost.out, 0);
         assert!(lost.to_release.is_none(), "released");
+    }
+
+    #[test]
+    fn a_lost_closure_waiting_to_be_handed_out_holds_the_release() {
+        let slot = slot();
+        let first = take_out(&slot);
+        slot.lock().to_release = Some(nothing());
+        // Set while the first is out (by the first, or on another thread).
+        let called = Arc::new(AtomicBool::new(false));
+        slot.lock().closure = Some(noting(&called));
+        assert!(first.returned().is_none(), "the one set meanwhile is due");
+        // The next `maintain` hands it out; it releases when it returns.
+        let second = {
+            let mut lost = slot.lock();
+            let _closure = lost.closure.take();
+            LostClosureOut::new(&slot, &mut lost)
+        };
+        assert!(second.returned().is_some(), "released after the second");
+    }
+
+    #[test]
+    fn the_latest_gathering_is_kept() {
+        let mut lost = LostClosure::default();
+        lost.keep(gathered(2));
+        lost.keep(gathered(1));
+        assert_eq!(lost.to_release.as_ref().map(|kept| kept.gathering), Some(2));
+        lost.keep(gathered(3));
+        assert_eq!(lost.to_release.as_ref().map(|kept| kept.gathering), Some(3));
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn a_lost_closure_that_panics_in_fire_puts_the_later_ones_back() {
+        let slot = slot();
+        let first = take_out(&slot);
+        let second = take_out(&slot);
+        slot.lock().to_release = Some(nothing());
+        let called = Arc::new(AtomicBool::new(false));
+        let mut closures = UserClosures::default();
+        closures.device_lost_invocations.push(DeviceLostInvocation {
+            closure: Some(Box::new(|_, _| panic!("a lost closure that panics"))),
+            reason: DeviceLostReason::Destroyed,
+            message: String::new(),
+            out: Some(first),
+        });
+        closures.device_lost_invocations.push(DeviceLostInvocation {
+            closure: Some(noting(&called)),
+            reason: DeviceLostReason::Destroyed,
+            message: String::new(),
+            out: Some(second),
+        });
+        let fired = std::panic::catch_unwind(core::panic::AssertUnwindSafe(|| closures.fire()));
+        assert!(fired.is_err());
+        let lost = slot.lock();
+        assert_eq!(lost.out, 0);
+        assert!(lost.closure.is_some() && !called.load(Ordering::SeqCst));
+        assert!(lost.to_release.is_some(), "not released: one is due");
     }
 }

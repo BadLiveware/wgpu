@@ -679,17 +679,26 @@ impl Device {
 
     /// Set a DeviceLostCallback on this device.
     ///
-    /// The callback is called once the device is lost or destroyed; one set
-    /// before it is dropped uncalled. The buffers and textures the device
-    /// tracks are destroyed only after the callback has returned (and any
-    /// other taken from the device meanwhile), so work recorded on the same
-    /// device outside wgpu (through [`Device::as_hal`]) can be ended in it.
+    /// On the native backends: setting a callback replaces the one set
+    /// before, which is dropped without being called. The callback is called
+    /// once: when the device is lost, inside the call that finds the loss,
+    /// or, once the device is destroyed, by the first poll that finds its
+    /// queue empty. The buffers and textures the device tracks are destroyed
+    /// only after it has returned, and after any callback set meanwhile has
+    /// been called and has returned too, so that work recorded on the same
+    /// device outside wgpu (through [`Device::as_hal`]) can be ended in it; a
+    /// callback that never returns keeps them. One set after they have been
+    /// destroyed is still called.
     ///
     /// Where the loss is found inside a call into the device (a submit that
     /// fails), the callback is called inside that call, with locks of the
     /// device held: it must not call into the device there. Where a poll
     /// finds it (a destroyed device), it is called after the poll, with
     /// nothing held.
+    ///
+    /// On the WebGPU backend, each callback set is attached to the device's
+    /// `lost` promise, and none replaces another; when the browser frees the
+    /// device's resources is the browser's.
     pub fn set_device_lost_callback(
         &self,
         callback: impl Fn(DeviceLostReason, String) + Send + 'static,

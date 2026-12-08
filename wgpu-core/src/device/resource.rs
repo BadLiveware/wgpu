@@ -5454,9 +5454,11 @@ impl Device {
         // does not call it with the reason `Destroyed`.
         //
         // 1) Resolve the GPUDevice device.lost promise. The closure is called
-        // outside its lock, so that it may poll the device or set a new closure;
-        // while it runs it is out, and the device's resources are not released
-        // (see `Device::lost_closures_out`).
+        // outside its lock, so that a poll on another thread is not held up by
+        // it, and it may set a new closure; it may still run with other locks of
+        // the device held (`lose` is called inside a submit), so it must not
+        // call into the device. While it runs it is out, and the device's
+        // resources are not released (see `Device::lost_closures_out`).
         let taken = {
             let mut device_lost_closure = self.device_lost_closure.lock();
             self.valid.store(false, Ordering::Release);

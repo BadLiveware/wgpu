@@ -1937,11 +1937,7 @@ impl Global {
         let device = self.hub.devices.get(device_id);
 
         // (The closure replaced is dropped outside the lock.)
-        let replaced = device
-            .device_lost_closure
-            .lock()
-            .closure
-            .replace(device_lost_closure);
+        let replaced = device.device_lost_closure.lock().set(device_lost_closure);
         drop(replaced);
     }
 

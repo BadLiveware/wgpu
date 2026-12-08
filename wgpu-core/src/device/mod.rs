@@ -220,7 +220,11 @@ impl UserClosures {
             // releases.
             if let Some(out) = invocation.out.take() {
                 if let Some(resources) = out.returned() {
-                    resources.release();
+                    // (After the poll's own drain: what the destruction
+                    // defers goes now too, as it would in the poll.)
+                    if let Some(device) = resources.release() {
+                        device.deferred_resource_destruction();
+                    }
                 }
             }
         }

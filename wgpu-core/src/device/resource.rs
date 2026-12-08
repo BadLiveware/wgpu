@@ -5528,15 +5528,19 @@ impl Device {
 /// held there), nor one that panics, and the next `maintain` releases. A
 /// closure set while one is out, or handed out by `maintain` and dropped
 /// uncalled (an error after `maintain`, or an earlier callback in `fire` that
-/// panicked, unless another has been set meanwhile), is handed out by the next
-/// `maintain`, and the release waits for it too. A closure set once the
-/// release has begun may be called during it or after.
+/// panicked, unless another has been set since, which replaced it), is handed
+/// out by the next `maintain`, and the release waits for it too. A closure set
+/// once the release has begun may be called during it or after.
 #[derive(Default)]
 pub(crate) struct LostClosure {
     /// The closure to be called on "lose the device".
     pub(crate) closure: Option<DeviceLostClosure>,
     /// How many closures have been taken and not yet returned.
     out: usize,
+    /// How many closures have been set (`LostClosure::set`): the one in
+    /// `closure`, or the one last taken, is the latest unless another has been
+    /// set since.
+    registered: u64,
     /// The device's buffers and textures as they stood at the latest gathering
     /// by a `maintain` that found the device lost: released by the last
     /// closure out, or by a `maintain` that finds none out.
@@ -5544,6 +5548,13 @@ pub(crate) struct LostClosure {
 }
 
 impl LostClosure {
+    /// Sets the closure, replacing one not yet handed out, which is given back
+    /// (to be dropped outside the lock).
+    pub(crate) fn set(&mut self, closure: DeviceLostClosure) -> Option<DeviceLostClosure> {
+        self.registered += 1;
+        self.closure.replace(closure)
+    }
+
     /// Keeps `resources` to be released, unless what is kept was gathered
     /// later (two polls may gather, and then keep, in either order).
     fn keep(&mut self, resources: GpuResourcesToRelease) {
@@ -5560,20 +5571,27 @@ impl LostClosure {
 /// One device-lost closure taken from `Device::device_lost_closure` and not yet
 /// returned: counted in `LostClosure::out` from its making to its `returned`,
 /// its `put_back`, or its drop (a closure that panicked).
-pub(crate) struct LostClosureOut(Option<Arc<Mutex<LostClosure>>>);
+pub(crate) struct LostClosureOut {
+    slot: Option<Arc<Mutex<LostClosure>>>,
+    /// Which closure set it was (`LostClosure::registered` as it was taken).
+    registration: u64,
+}
 
 impl LostClosureOut {
     /// Counts a closure taken from `lost`, the locked contents of `slot`.
     fn new(slot: &Arc<Mutex<LostClosure>>, lost: &mut LostClosure) -> Self {
         lost.out += 1;
-        Self(Some(slot.clone()))
+        Self {
+            slot: Some(slot.clone()),
+            registration: lost.registered,
+        }
     }
 
     /// The closure has returned: what is to be released, if it was the last
     /// one out and no other waits to be handed out (set meanwhile, or put
     /// back: the next `maintain` hands it out, and it releases).
     pub(crate) fn returned(mut self) -> Option<GpuResourcesToRelease> {
-        let slot = self.0.take()?;
+        let slot = self.slot.take()?;
         let mut lost = slot.lock();
         lost.out -= 1;
         if lost.out == 0 && lost.closure.is_none() {
@@ -5584,20 +5602,20 @@ impl LostClosureOut {
     }
 
     /// The closure was not called: it goes back, unless another has been set
-    /// meanwhile (then it is dropped, outside the lock).
+    /// since, which replaced it, whether that one waits or is out too (then it
+    /// is dropped, outside the lock).
     pub(crate) fn put_back(mut self, closure: DeviceLostClosure) {
-        let Some(slot) = self.0.take() else {
+        let Some(slot) = self.slot.take() else {
             return;
         };
         let unused = {
             let mut lost = slot.lock();
             lost.out -= 1;
-            match lost.closure {
-                None => {
-                    lost.closure = Some(closure);
-                    None
-                }
-                Some(_) => Some(closure),
+            if lost.closure.is_none() && lost.registered == self.registration {
+                lost.closure = Some(closure);
+                None
+            } else {
+                Some(closure)
             }
         };
         drop(unused);
@@ -5606,7 +5624,7 @@ impl LostClosureOut {
 
 impl Drop for LostClosureOut {
     fn drop(&mut self) {
-        if let Some(slot) = self.0.take() {
+        if let Some(slot) = self.slot.take() {
             slot.lock().out -= 1;
         }
     }
@@ -5622,18 +5640,25 @@ pub(crate) struct GpuResourcesToRelease {
 }
 
 impl GpuResourcesToRelease {
-    pub(crate) fn release(self) {
+    /// Destroys them; their device given back where one of them still lived
+    /// (what their destruction defers, their views and bind groups, goes at
+    /// the device's next `deferred_resource_destruction`).
+    pub(crate) fn release(self) -> Option<Arc<Device>> {
+        let mut device = None;
         // During these iterations, we discard all errors. We don't care!
         for buffer in self.buffers {
             if let Some(buffer) = Weak::upgrade(&buffer) {
                 buffer.destroy();
+                device.get_or_insert_with(|| buffer.device.clone());
             }
         }
         for texture in self.textures {
             if let Some(texture) = Weak::upgrade(&texture) {
                 texture.destroy();
+                device.get_or_insert_with(|| texture.device.clone());
             }
         }
+        device
     }
 }
 
@@ -5675,6 +5700,14 @@ mod lost_closure_tests {
 
     fn nothing() -> GpuResourcesToRelease {
         gathered(0)
+    }
+
+    /// The closure in `slot`, handed out as `Device::maintain` does.
+    fn hand_out(slot: &Arc<Mutex<LostClosure>>) -> (DeviceLostClosure, LostClosureOut) {
+        let mut lost = slot.lock();
+        let closure = lost.closure.take().expect("a closure set");
+        let out = LostClosureOut::new(slot, &mut lost);
+        (closure, out)
     }
 
     fn noting(called: &Arc<AtomicBool>) -> DeviceLostClosure {
@@ -5722,7 +5755,7 @@ mod lost_closure_tests {
         let out = take_out(&slot);
         let newer = Arc::new(AtomicBool::new(false));
         let older = Arc::new(AtomicBool::new(false));
-        slot.lock().closure = Some(noting(&newer));
+        let _ = slot.lock().set(noting(&newer));
         out.put_back(noting(&older));
         let closure = slot.lock().closure.take().expect("kept");
         closure(DeviceLostReason::Destroyed, String::new());
@@ -5780,6 +5813,25 @@ mod lost_closure_tests {
             LostClosureOut::new(&slot, &mut lost)
         };
         assert!(second.returned().is_some(), "released after the second");
+    }
+
+    #[test]
+    fn only_the_latest_lost_closure_set_is_put_back() {
+        let slot = slot();
+        let older_called = Arc::new(AtomicBool::new(false));
+        let newer_called = Arc::new(AtomicBool::new(false));
+        let _ = slot.lock().set(noting(&older_called));
+        let (older, older_out) = hand_out(&slot);
+        let _ = slot.lock().set(noting(&newer_called));
+        let (newer, newer_out) = hand_out(&slot);
+        // Both dropped unfired (two polls' `fire`s that panicked), the older
+        // put back first.
+        older_out.put_back(older);
+        newer_out.put_back(newer);
+        let closure = slot.lock().closure.take().expect("the newer put back");
+        closure(DeviceLostReason::Destroyed, String::new());
+        assert!(newer_called.load(Ordering::SeqCst) && !older_called.load(Ordering::SeqCst));
+        assert_eq!(slot.lock().out, 0);
     }
 
     #[test]

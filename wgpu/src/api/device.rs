@@ -679,16 +679,18 @@ impl Device {
 
     /// Set a DeviceLostCallback on this device.
     ///
-    /// On the native backends: setting a callback replaces the one set
-    /// before, which is dropped without being called. The callback is called
+    /// On the native backends: setting a callback replaces one not yet
+    /// called, which is dropped without being called. The callback is called
     /// once: when the device is lost, inside the call that finds the loss,
     /// or, once the device is destroyed, by the first poll that finds its
     /// queue empty. The buffers and textures the device tracks are destroyed
-    /// only after it has returned, and after any callback set meanwhile has
-    /// been called and has returned too, so that work recorded on the same
-    /// device outside wgpu (through [`Device::as_hal`]) can be ended in it; a
-    /// callback that never returns keeps them. One set after they have been
-    /// destroyed is still called.
+    /// only once every callback called has returned and none set waits to be
+    /// called, so that work recorded on the same device outside wgpu (through
+    /// [`Device::as_hal`]) can be ended in it: a callback set while another
+    /// runs is called by the next poll, and the destruction waits for it (a
+    /// program that polls no more keeps the resources until it drops them);
+    /// a callback that never returns keeps them. One set once their
+    /// destruction has begun is called during it or after.
     ///
     /// Where the loss is found inside a call into the device (a submit that
     /// fails), the callback is called inside that call, with locks of the
